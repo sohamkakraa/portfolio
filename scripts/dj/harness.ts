@@ -36,6 +36,7 @@ async function syncTest() {
   d.fader.gain.setValueAtTime(1, 0);
   const rate = 1.06;
   d.play(1, 2.0, rate); // position 2.0 s is a beat at 120 bpm
+  await Promise.all(decks.map((d) => d.flush()));
   const buf = await ctx.startRendering();
   const got = onsets(buf.getChannelData(0), 0.9, 6);
   const expected = got.map((_, k) => 1 + (k * 0.5) / rate);
@@ -73,6 +74,7 @@ async function transitionTest() {
       decks[0].play(0.5, tr.outAt - lead, 1);
       const t0 = 0.5 + lead;
       const sched = scheduleTransition(ctx, decks[0], decks[1], tr, t0, perc, { delay: echoDelay }, a, b);
+      await Promise.all(decks.map((d) => d.flush()));
       const buf = await ctx.startRendering();
       const x = buf.getChannelData(0);
       const rms = (from: number, to: number) => {
@@ -104,6 +106,7 @@ async function transitionTest() {
         pair: `${tracks[ia].title}>${tracks[ib].title}`,
         type: tr.type,
         bars: tr.bars,
+        outAt: +tr.outAt.toFixed(1),
         peak: +peak.toFixed(2),
         before: +rms(t0 - 8, t0 - 4).toFixed(3),
         during: +rms(sched.begins, sched.ends + 0.5).toFixed(3),

@@ -72,7 +72,11 @@ function getWorker(): Worker {
 
 const cacheKey = (file: File) => `dj:analysis:v${CACHE_VERSION}:${file.name}:${file.size}`;
 
-export async function analyseFile(ctx: BaseAudioContext, file: File): Promise<TrackAnalysis> {
+/** A context used only for decoding, so analysis never waits on the playback engine. */
+let decodeCtx: OfflineAudioContext | null = null;
+
+export async function analyseFile(file: File): Promise<TrackAnalysis> {
+  const ctx = (decodeCtx ??= new OfflineAudioContext(2, 1, 44100));
   try {
     const hit = localStorage.getItem(cacheKey(file));
     if (hit) return JSON.parse(hit) as TrackAnalysis;

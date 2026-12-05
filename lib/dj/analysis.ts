@@ -258,19 +258,28 @@ function estimateTempo(env: Float32Array): { bpm: number; phase: number; confide
 }
 
 /**
- * The spectral frames place a beat to within a frame or two. Beatmatching needs better than that:
- * two kicks 25 ms apart are heard as a flam. This slides the grid over a 1 ms envelope of the low
- * band and keeps the shift where the attacks line up.
+ * The spectral frames place a beat to within a frame or two and the tempo to within a few
+ * thousandths of a percent. Beatmatching needs better on both counts: two kicks 25 ms apart are
+ * heard as a flam, and a tempo that is off by 0.01 bpm walks the grid 20 ms out over one song.
+ *
+ * So the grid is locked a second time on a 1 ms timeline. A kick is the moment a sharp
+ * full-band attack and a jump in low-frequency energy happen together; a hi-hat has the attack
+ * without the lows, and an off-beat bass note has the lows without the attack. Folding that
+ * "kick score" over the beat length shows where in the beat the kicks sit. Doing the same in
+ * short stretches along the track shows whether they slide, and the slide corrects the tempo.
  */
-function refineBeatPhase(x: Float32Array, firstBeat: number, beatSec: number): number {
+function lockGrid(x: Float32Array, bpm0: number): { bpm: number; firstBeat: number } {
   const step = Math.round(ANALYSIS_RATE / 1000);
   const n = Math.floor(x.length / step);
-  const envLow = new Float32Array(n);
+  // One index is `step` samples, which is close to a millisecond but not exactly one.
+  const per = step / ANALYSIS_RATE;
+  const seconds = n * per;
   const envAll = new Float32Array(n);
-  const a = Math.exp((-2 * Math.PI * 160) / ANALYSIS_RATE);
+  const lowSum = new Float64Array(n + 1);
+  const a = Math.exp((-2 * Math.PI * 150) / ANALYSIS_RATE);
   let lp = 0;
-  let sumLow = 0;
-  let sumAll = 0;
+  let totalLow = 0;
+  let totalAll = 0;
   for (let i = 0; i < n; i++) {
     let lo = 0;
     let all = 0;
@@ -280,37 +289,93 @@ function refineBeatPhase(x: Float32Array, firstBeat: number, beatSec: number): n
       lo += lp * lp;
       all += v * v;
     }
-    envLow[i] = Math.sqrt(lo / step);
     envAll[i] = Math.sqrt(all / step);
-    sumLow += envLow[i];
-    sumAll += envAll[i];
+    const l = Math.sqrt(lo / step);
+    lowSum[i + 1] = lowSum[i] + l;
+    totalLow += l;
+    totalAll += envAll[i];
   }
-  const env = sumLow > sumAll * 0.25 ? envLow : envAll;
-  const rise = new Float32Array(n);
-  for (let i = 3; i < n; i++) rise[i] = Math.max(0, env[i] - env[i - 3]);
-  const msPerStep = (step / ANALYSIS_RATE) * 1000;
-  let best = -1;
-  let bestShift = 0;
-  for (let shift = -60; shift <= 60; shift++) {
-    let s = 0;
-    for (let t = firstBeat; t < x.length / ANALYSIS_RATE; t += beatSec) {
-      const idx = Math.round((t * 1000 + shift) / msPerStep);
-      if (idx >= 0 && idx < n) s += rise[idx];
+  const hasLows = totalLow > totalAll * 0.2;
+  const score = new Float32Array(n);
+  for (let i = 40; i < n - 50; i++) {
+    const attack = Math.max(0, envAll[i] - envAll[i - 2]);
+    if (!attack) continue;
+    if (!hasLows) {
+      score[i] = attack;
+      continue;
     }
-    if (s > best) {
-      best = s;
-      bestShift = shift;
-    }
+    const after = (lowSum[i + 45] - lowSum[i + 5]) / 40;
+    const before = (lowSum[i - 5] - lowSum[i - 35]) / 30;
+    score[i] = Math.sqrt(attack * Math.max(0, after - before));
   }
-  // `rise` peaks a couple of milliseconds into the attack; step back to where it begins.
-  let t = firstBeat + (bestShift - 3) / 1000;
-  if (t < 0 && t > -0.01) t = 0;
-  while (t < 0) t += beatSec;
-  while (t >= beatSec) t -= beatSec;
-  return t;
-}
 
-/* ── Key ─────────────────────────────────────────────────────────────── */
+  /** Where in the beat the kicks sit between two times, to the millisecond, and how clearly. */
+  const fold = (period: number, from: number, to: number, near?: number) => {
+    const bins = Math.round(period * 1000);
+    const h = new Float32Array(bins);
+    for (let i = Math.floor(from / per); i < Math.min(n, Math.floor(to / per)); i++) {
+      if (score[i]) h[Math.floor((((i * per) % period) / period) * bins) % bins] += score[i];
+    }
+    let best = -1;
+    let at = 0;
+    let sum = 0;
+    for (let k = 0; k < bins; k++) {
+      const v = h[(k + bins - 2) % bins] + 2 * h[(k + bins - 1) % bins] + 3 * h[k] + 2 * h[(k + 1) % bins] + h[(k + 2) % bins];
+      sum += v;
+      if (near !== undefined) {
+        let d = Math.abs(k - near);
+        d = Math.min(d, bins - d);
+        if (d > 45) continue;
+      }
+      if (v > best) {
+        best = v;
+        at = k;
+      }
+    }
+    return { phase: (at / bins) * period, bin: at, bins, clarity: best / (sum / bins + 1e-12) };
+  };
+
+  let period = 60 / bpm0;
+  for (let pass = 0; pass < 2; pass++) {
+    const whole = fold(period, 0, seconds);
+    const span = 32 * period;
+    let sw = 0;
+    let st = 0;
+    let sd = 0;
+    let stt = 0;
+    let std = 0;
+    let used = 0;
+    for (let from = 0; from + span <= seconds; from += span) {
+      const part = fold(period, from, from + span, whole.bin);
+      if (part.clarity < 4) continue;
+      let d = part.bin - whole.bin;
+      if (d > part.bins / 2) d -= part.bins;
+      if (d < -part.bins / 2) d += part.bins;
+      const t = from + span / 2;
+      const w = part.clarity;
+      const dSec = (d / part.bins) * period;
+      sw += w;
+      st += w * t;
+      sd += w * dSec;
+      stt += w * t * t;
+      std += w * t * dSec;
+      used++;
+    }
+    const spread = sw * stt - st * st;
+    if (used < 4 || spread <= 0) break;
+    // Seconds the kicks slide per second of music. Positive means the real beat is longer.
+    const slide = (sw * std - st * sd) / spread;
+    if (Math.abs(slide) > 0.003) break;
+    period *= 1 + slide;
+  }
+  const locked = fold(period, 0, seconds);
+  // The attack measure peaks about two milliseconds into the hit; step back to where it starts.
+  let t = locked.phase - 0.002;
+  while (t < 0) t += period;
+  while (t >= period) t -= period;
+  if (period - t < 0.004) t = 0;
+  return { bpm: 60 / period, firstBeat: t };
+}
 
 const KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
 const KS_MINOR = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
@@ -396,24 +461,18 @@ export function analyseSamples(channels: Float32Array[], sampleRate: number): Tr
 
   const env = normalise(fr.flux);
   const tempo = estimateTempo(env);
-  const bpm = tempo.bpm;
-  const beatFrames = (60 * FPS) / bpm;
+  // Lock tempo and beat phase on the kicks, at millisecond resolution.
+  const grid = lockGrid(x, tempo.bpm);
+  const bpm = grid.bpm;
+  const firstBeat = grid.firstBeat;
   const beatSec = 60 / bpm;
   const barSec = beatSec * 4;
-
-  // Beat phase: hats and claps sit between kicks and are louder in the full-band flux, so lock
-  // the grid to low-frequency onsets when the track has them.
+  const beatFrames = beatSec * FPS;
   const lowEnv = normalise(fr.lowFlux);
-  let lowMean = 0;
-  for (let i = 0; i < lowEnv.length; i++) lowMean += lowEnv[i];
-  lowMean /= Math.max(1, lowEnv.length);
-  const lowComb = combScore(lowEnv, beatFrames);
-  const beatPhase = lowComb.score > lowMean * 2.5 ? lowComb.phase : tempo.phase;
 
   // Per-beat energy, then one search for both the downbeat and the phrase start. Arrangement
   // changes (drums in, bass out, the drop) land on the first beat of an 8-bar phrase, so the
   // offset whose 32-beat grid collects the most change is the phrase grid.
-  const firstBeat = refineBeatPhase(x, (beatPhase % beatFrames) / FPS, beatSec);
   const nBeats = Math.max(4, Math.floor((duration - firstBeat) / beatSec));
   const beatE = new Float32Array(nBeats);
   const beatLow = new Float32Array(nBeats);
@@ -629,7 +688,7 @@ export function analyseSamples(channels: Float32Array[], sampleRate: number): Tr
 
   return {
     duration,
-    bpm: Math.round(bpm * 100) / 100,
+    bpm: Math.round(bpm * 1000) / 1000,
     bpmConfidence: tempo.confidence,
     gridStart: Math.max(0, gridStart),
     key: key.key,

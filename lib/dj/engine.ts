@@ -13,12 +13,26 @@ import SignalsmithStretch from "signalsmith-stretch";
 import type { Track, TrackAnalysis, Transition } from "./types";
 import { clamp } from "./theory";
 
+interface StretchChange {
+  active?: boolean;
+  input?: number;
+  rate?: number;
+  semitones?: number;
+}
+
 interface StretchNode extends AudioNode {
   inputTime: number;
-  schedule(opts: { output?: number; active?: boolean; input?: number; rate?: number; semitones?: number }): void;
+  schedule(opts: StretchChange & { output: number; outputTime: number }): Promise<unknown>;
   addBuffers(buffers: Float32Array[]): Promise<number>;
   dropBuffers(): Promise<unknown>;
   latency(): number;
+}
+
+/** Served from public/dj. A copy of node_modules/signalsmith-stretch (MIT, Signalsmith Audio)
+ * with one line patched so several changes can be scheduled ahead: search it for "AI DJ patch". */
+function workletUrl(): string {
+  if (typeof window === "undefined") return "";
+  return (window as unknown as { DJ_WORKLET_URL?: string }).DJ_WORKLET_URL ?? "/dj/signalsmith-stretch.mjs";
 }
 
 const KILL_DB = -30;
@@ -41,6 +55,8 @@ export class Deck {
   private readonly trim: GainNode;
   track: Track | null = null;
   private segments: Segment[] = [];
+  private events: { at: number; change: StretchChange }[] = [];
+  private pending: Promise<unknown>[] = [];
   stopAt = Infinity;
 
   constructor(
@@ -81,6 +97,11 @@ export class Deck {
     this.reset(0);
   }
 
+  /** The deck's signal before EQ, filters and fader. For meters and for the mix checker. */
+  get tap(): AudioNode {
+    return this.trim;
+  }
+
   /** Return every control to neutral with the fader closed. */
   reset(at: number) {
     for (const p of [this.low.gain, this.mid.gain, this.high.gain]) {
@@ -98,7 +119,8 @@ export class Deck {
   }
 
   async load(track: Track, channels: Float32Array[]) {
-    this.stretch.schedule({ output: this.ctx.currentTime, active: false });
+    this.events = [];
+    this.stretch.schedule({ output: this.ctx.currentTime, outputTime: this.ctx.currentTime, active: false });
     await this.stretch.dropBuffers();
     const stereo = channels.length >= 2 ? [channels[0], channels[1]] : [channels[0], channels[0]];
     await this.stretch.addBuffers(stereo);
@@ -110,20 +132,49 @@ export class Deck {
     this.reset(this.ctx.currentTime);
   }
 
+  /**
+   * Send one change to the stretcher. The library drops every change it holds at or after the
+   * time it is told about (the current time, unless `outputTime` says otherwise), so a change
+   * sent without care wipes later ones: a tempo nudge would erase the stop that follows it, and
+   * in an offline render everything but the last call would vanish. So the deck keeps its own
+   * list, and after each new change it sends again whatever comes later, in order.
+   */
+  private sendChange(at: number, change: StretchChange) {
+    let i = this.events.length;
+    while (i > 0 && this.events[i - 1].at > at) i--;
+    this.events.splice(i, 0, { at, change });
+    for (const e of this.events.slice(i)) {
+      this.pending.push(this.stretch.schedule({ ...e.change, output: e.at, outputTime: e.at }));
+    }
+    if (this.pending.length > 64) this.pending = this.pending.slice(-16);
+  }
+
+  /**
+   * Resolves once the stretcher has received everything sent so far. Live playback never needs
+   * this, since changes are sent ahead of time. An offline render does: it runs faster than the
+   * messages travel, so it must wait here before it starts.
+   */
+  async flush() {
+    await Promise.all(this.pending);
+    this.pending = [];
+  }
+
   play(at: number, pos: number, rate: number) {
-    this.stretch.schedule({ output: at, input: pos, rate, semitones: 0, active: true });
+    this.events = this.events.filter((e) => e.at < at);
+    this.sendChange(at, { input: pos, rate, semitones: 0, active: true });
     this.segments = [{ ctx: at, pos, rate }];
     this.stopAt = Infinity;
   }
 
   setRate(at: number, rate: number) {
     const pos = this.positionAt(at);
-    this.stretch.schedule({ output: at, rate });
+    this.sendChange(at, { rate });
     this.segments.push({ ctx: at, pos, rate });
   }
 
   stop(at: number) {
-    this.stretch.schedule({ output: at, active: false });
+    this.events = this.events.filter((e) => e.at < at);
+    this.sendChange(at, { active: false });
     this.stopAt = at;
   }
 
@@ -296,13 +347,18 @@ export function scheduleTransition(
       break;
     }
     case "filter_fade": {
-      const swap = t0 + L * 0.25;
-      sweep(A.hp.frequency, 20, t0, 1900, end);
-      ramp(A.fader.gain, 1, t0 + L * 0.7, 0, end);
+      // The outgoing track loses its low end by the halfway point, which is where the incoming
+      // bassline arrives: one bassline at a time. Both faders sit a little under full while the
+      // two share the room, so the overlap is not louder than either track alone.
+      sweep(A.hp.frequency, 20, t0, 260, mid);
+      sweep(A.hp.frequency, 260, mid, 1900, end);
+      ramp(A.fader.gain, 1, t0, 0.8, mid);
+      ramp(A.fader.gain, 0.8, t0 + L * 0.7, 0, end);
       B.low.gain.setValueAtTime(KILL_DB, t0);
-      ramp(B.low.gain, KILL_DB, swap, 0, swap + beat);
+      ramp(B.low.gain, KILL_DB, mid - beat / 2, 0, mid + beat / 2);
       sweep(B.lp.frequency, 280, t0, 20000, mid);
-      ramp(B.fader.gain, 0.0, t0, 1, t0 + bar);
+      ramp(B.fader.gain, 0.0, t0, 0.8, t0 + bar);
+      ramp(B.fader.gain, 0.8, mid, 1, t0 + L * 0.7);
       break;
     }
     case "mashup": {
@@ -348,36 +404,65 @@ export function scheduleTransition(
       break;
     }
     case "drum_bridge": {
-      // Four bars of drums under the outgoing track at its tempo, then four bars that slide to
-      // the new tempo. The incoming track lands on the one with a crash.
+      // The DJ's own drums carry the room between two tempos. First half: drums come in under
+      // the outgoing track at its tempo while it thins out, and it leaves on an echo. Then the
+      // drums slide to the new tempo. Last two bars: the drums hold the new tempo and the
+      // incoming track is teased in under them, filtered, so that when it lands on the one
+      // with its bass the room already knows it. Bare drums alone sound like a gap.
       const beats = tr.bars * 4;
-      const half = beats / 2;
+      const hold = beats / 2;
+      const beatB = 60 / b.bpm;
+      const tease = b.bpmConfidence >= 0.5 && tr.inAt >= 8 * beatB ? 8 : 0;
+      const slideEnd = beats - tease;
       const times: number[] = [];
       let t = t0;
       for (let i = 0; i <= beats; i++) {
         times.push(t);
-        const f = i < half ? 0 : (i - half) / half;
-        const bpm = bpmA * Math.pow(b.bpm / bpmA, f);
-        t += 60 / bpm;
+        const f = i < hold ? 0 : i >= slideEnd ? 1 : (i - hold) / (slideEnd - hold);
+        t += 60 / (bpmA * Math.pow(b.bpm / bpmA, f));
       }
       const bridgeEnd = times[beats];
-      const fadeEnd = times[half];
-      sweep(A.hp.frequency, 20, t0, 1400, fadeEnd);
-      ramp(A.fader.gain, 1, t0 + (fadeEnd - t0) * 0.5, 0, fadeEnd);
+      const leave = times[hold];
+      sweep(A.hp.frequency, 20, t0, 700, leave);
+      ramp(A.fader.gain, 1, t0, 0.7, leave - 0.012);
+      A.fader.gain.linearRampToValueAtTime(0, leave);
+      echo.delay.delayTime.setValueAtTime(clamp(beat * 0.75, 0.05, 1.9), times[hold - 1] - 0.05);
+      A.send.gain.setValueAtTime(1, times[hold - 1]);
+      A.send.gain.setValueAtTime(0, leave);
       for (let i = 0; i < beats; i++) {
         const dur = times[i + 1] - times[i];
         const level = Math.min(1, (i + 1) / 4);
-        perc.kick(times[i], 0.85 * level);
-        perc.hat(times[i] + dur / 2, 0.16 * level);
-        if (i % 4 === 1 || i % 4 === 3) perc.clap(times[i], 0.36 * level);
+        perc.kick(times[i], 0.7 * level);
+        perc.hat(times[i] + dur / 2, 0.13 * level);
+        if (i >= hold) {
+          perc.hat(times[i] + dur / 4, 0.07);
+          perc.hat(times[i] + (dur * 3) / 4, 0.07);
+        }
+        if (i % 4 === 1 || i % 4 === 3) perc.clap(times[i], 0.3 * level);
         // A roll into the landing.
-        if (i >= beats - 2) perc.clap(times[i] + dur / 2, 0.3);
+        if (i >= beats - 2) perc.clap(times[i] + dur / 2, 0.24);
       }
-      perc.riser(times[beats - 8], bridgeEnd, 0.24);
-      perc.crash(bridgeEnd, 0.24);
+      perc.riser(leave, bridgeEnd, 0.2);
+      perc.crash(bridgeEnd, 0.2);
+      rateB = 1;
+      if (tease) {
+        const from = times[slideEnd];
+        B.hp.frequency.setValueAtTime(900, from);
+        B.hp.frequency.exponentialRampToValueAtTime(20, bridgeEnd);
+        B.low.gain.setValueAtTime(KILL_DB, from);
+        B.low.gain.setValueAtTime(KILL_DB, bridgeEnd - 0.03);
+        B.low.gain.linearRampToValueAtTime(0, bridgeEnd);
+        ramp(B.fader.gain, 0, from, 0.7, times[slideEnd + 4]);
+        B.fader.gain.setValueAtTime(0.7, bridgeEnd - 0.03);
+        B.fader.gain.linearRampToValueAtTime(1, bridgeEnd);
+        inStart = from;
+        ends = bridgeEnd + 0.05;
+        B.play(inStart, tr.inAt - tease * beatB, 1);
+        A.stop(leave + 0.25);
+        return { begins, inStart, ends };
+      }
       B.fader.gain.setValueAtTime(1, bridgeEnd);
       inStart = bridgeEnd;
-      rateB = 1;
       ends = bridgeEnd + 0.05;
       break;
     }
@@ -464,6 +549,9 @@ export class Engine {
 
   static async create(host: EngineHost): Promise<Engine> {
     const ctx = new AudioContext({ latencyHint: "playback" });
+    // The stretch worklet only finishes loading on a running context, and browsers keep a
+    // context suspended until a click. Call this from a click handler.
+    await ctx.resume();
     const engine = new Engine(ctx, host);
     const { decks, perc, echoDelay } = await buildDesk(ctx, engine.master);
     engine.decks = decks;
@@ -648,6 +736,10 @@ export async function buildDesk(ctx: BaseAudioContext, out: AudioNode, deckCount
   feedback.connect(echoDelay);
   echoTone.connect(out);
 
+  // The library normally builds its worklet from its own source text, which a bundler has
+  // rewritten by the time it runs here. Pointing it at an untouched copy of the file avoids that.
+  const url = workletUrl();
+  if (url) (SignalsmithStretch as unknown as { moduleUrl?: string }).moduleUrl = url;
   const decks: Deck[] = [];
   for (let i = 0; i < deckCount; i++) {
     const stretch = (await SignalsmithStretch(ctx, {

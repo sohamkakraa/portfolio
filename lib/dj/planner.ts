@@ -52,6 +52,39 @@ export function exitPoint(a: TrackAnalysis, short: boolean): number {
   return clamp(t, min, a.cues.mixOut);
 }
 
+/**
+ * The best phrase boundary to leave a track between two positions, for a short play or a
+ * "mix now". A DJ leaves when a strong section has just finished, never as one is about to
+ * hit and never halfway up a build. Ties go to the boundary nearest `ideal`.
+ */
+export function exitNear(a: TrackAnalysis, earliest: number, ideal: number, latest: number): number {
+  const phrase = barOf(a) * 8;
+  let best = snapPhrase(a, ideal);
+  let bestScore = -Infinity;
+  for (let t = snapPhrase(a, earliest); t <= latest + 0.01; t += phrase) {
+    if (t < earliest - 0.01 || t > a.duration - phrase / 2) continue;
+    const before = sectionAt(a, t - phrase / 2);
+    const after = sectionAt(a, t + phrase / 2);
+    let score = 0;
+    if (before !== after) {
+      const fall = before.energy - after.energy;
+      score = fall >= -0.1 ? 0.4 + fall : -1 + fall;
+      if (before.kind === "drop") score += 0.3;
+      if (after.kind === "drop" || after.kind === "build") score -= 0.6;
+    } else if (before.kind === "build") score = -0.8;
+    else if (before.kind === "breakdown" || before.kind === "intro") score = -0.4;
+    score -= (0.15 * Math.abs(t - ideal)) / phrase;
+    if (score > bestScore) {
+      bestScore = score;
+      best = t;
+    }
+  }
+  return best;
+}
+
+/** Techniques where both tracks play together for the length of the transition. */
+export const OVERLAPS: TransitionType[] = ["blend", "bass_swap", "filter_fade", "mashup"];
+
 export interface Candidate {
   type: TransitionType;
   bars: number;
@@ -99,8 +132,11 @@ export function candidates(A: Track, B: Track, shortA = false): Candidate[] {
     return bars;
   };
   const list: Candidate[] = [];
+  // A short play leaves at the end of a strong section. An overlap has to sit inside that
+  // section, ending as it ends: started any later, the outgoing track is already in its quiet
+  // part and the blend has nothing to carry it.
   const add = (type: TransitionType, bars: number, score: number, reason: string, outAt = outBase, inAt = inFor(bars), inRate = rate) =>
-    list.push({ type, bars, score: clamp(score, 0, 1), reason, outAt, inAt, inRate });
+    list.push({ type, bars, score: clamp(score, 0, 1), reason, outAt: shortA && OVERLAPS.includes(type) ? outAt - bars * barA : outAt, inAt, inRate });
 
   if (matchable) {
     const clash = aVocal > 0.6 && bVocal > 0.6 ? 0.2 : 0;

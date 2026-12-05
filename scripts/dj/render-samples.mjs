@@ -6,10 +6,11 @@ import fs from "fs";
 import path from "path";
 const [dir, outDir, jobFile] = process.argv.slice(2);
 const job = JSON.parse(fs.readFileSync(jobFile, "utf8"));
-const types = { ".js": "text/javascript", ".html": "text/html", ".mp3": "audio/mpeg", ".wav": "audio/wav" };
+const types = { ".js": "text/javascript", ".mjs": "text/javascript", ".html": "text/html", ".mp3": "audio/mpeg", ".wav": "audio/wav" };
 const srv = http
   .createServer((q, r) => {
-    const f = path.join(dir, decodeURIComponent(q.url === "/" ? "/index.html" : q.url));
+    // The stretch worklet is the patched copy the site serves, so tests run the same code.
+    const f = q.url.startsWith("/dj/") ? path.join("public", q.url) : path.join(dir, decodeURIComponent(q.url === "/" ? "/index.html" : q.url));
     fs.readFile(f, (e, d) => {
       if (e) {
         r.writeHead(404);
@@ -24,15 +25,17 @@ const srv = http
 const b = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined });
 const p = await b.newPage();
 p.on("pageerror", (e) => console.log("[error]", e.message));
-let fd = null;
-await p.exposeFunction("savePcm", (b64) => fs.writeSync(fd, Buffer.from(b64, "base64")));
+let fd = {};
+await p.exposeFunction("savePcm", (which, b64) => fs.writeSync(fd[which], Buffer.from(b64, "base64")));
 await p.goto("http://localhost:4598/");
 if (job.analyse) console.table(await p.evaluate((n) => window.analyseAll(n), job.analyse));
 for (const m of job.mixes ?? []) {
   const raw = path.join(outDir, `${m.name}.pcm`);
-  fd = fs.openSync(raw, "w");
+  fd = { mix: fs.openSync(raw, "w"), stems: fs.openSync(path.join(outDir, `${m.name}.stems`), "w") };
   const res = await p.evaluate((m) => window.renderMix(m.tracks, m.stay, m.force ?? []), m);
-  fs.closeSync(fd);
+  fs.closeSync(fd.mix);
+  fs.closeSync(fd.stems);
+  fs.writeFileSync(path.join(outDir, `${m.name}.json`), JSON.stringify({ sampleRate: 44100, stemRate: 11025, decks: m.tracks.length, seconds: res.seconds, transitions: res.timeline }, null, 1));
   console.log(`\n${m.name}: ${res.seconds.toFixed(0)}s, peak ${res.peak}`);
   for (const n of res.notes) console.log("  " + n);
 }
