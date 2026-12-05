@@ -633,7 +633,7 @@ export class Engine {
 }
 
 /** Build two decks, the echo bus and the percussion voice on a context. */
-export async function buildDesk(ctx: BaseAudioContext, out: AudioNode) {
+export async function buildDesk(ctx: BaseAudioContext, out: AudioNode, deckCount = 2) {
   const echoIn = ctx.createGain();
   const echoDelay = ctx.createDelay(2);
   echoDelay.delayTime.value = 0.36;
@@ -649,7 +649,7 @@ export async function buildDesk(ctx: BaseAudioContext, out: AudioNode) {
   echoTone.connect(out);
 
   const decks: Deck[] = [];
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < deckCount; i++) {
     const stretch = (await SignalsmithStretch(ctx, {
       numberOfInputs: 0,
       numberOfOutputs: 1,

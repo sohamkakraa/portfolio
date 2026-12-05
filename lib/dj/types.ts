@@ -122,6 +122,13 @@ export interface PartyBrief {
   phase: "warmup" | "build" | "peak" | "cooldown";
 }
 
+/** What the room is telling the DJ, gathered from guests' phones. */
+export interface CrowdSignal {
+  fire: number;
+  skip: number;
+  recentRequests: string[];
+}
+
 export interface SetPlan {
   order: string[];
   transitions: Transition[];
@@ -151,5 +158,7 @@ export interface RoomState {
   nowPlaying: { title: string; artist: string; art?: string } | null;
   upNext: { title: string; artist: string }[];
   requests: GuestRequest[];
+  /** Reactions from phones to the track that is playing now. Reset when the track changes. */
+  votes: { fire: number; skip: number };
   updatedAt: number;
 }
